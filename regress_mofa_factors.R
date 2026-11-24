@@ -1407,61 +1407,51 @@ aucFromScores <- function(y01, score) {
 }
 
 extractTermPValue <- function(model, term) {
-	# Obtain an omnibus p-value for a model term using drop1(). This is especially
-	# useful when the term is categorical and expands to multiple dummy coefficients.
+	# drop1() labels non-syntactic variable names with backticks. Match the
+	# actual term label rather than assuming the unquoted name is present.
 	test_type <- if (inherits(model, "glm")) "Chisq" else "F"
 	drop_tab <- try(stats::drop1(model, test = test_type), silent = TRUE)
-	if (inherits(drop_tab, "try-error") || !(term %in% rownames(drop_tab))) {
-		return(NA_real_)
-	}
-	
+	if (inherits(drop_tab, "try-error")) return(NA_real_)
+	term_names <- c(term, quoteFormulaName(term))
+	matched <- match(term_names, rownames(drop_tab), nomatch = 0L)
+	matched <- matched[matched > 0L]
+	if (!length(matched)) return(NA_real_)
 	p_cols <- grep("^Pr\\(", colnames(drop_tab), value = TRUE)
-	if (length(p_cols) == 0L) {
-		return(NA_real_)
-	}
-	
-	unname(drop_tab[term, p_cols[1]])
+	if (!length(p_cols)) return(NA_real_)
+	unname(drop_tab[matched[1L], p_cols[1L]])
 }
 
 extractAssociationCoefficient <- function(model, term = "F") {
-	# Extract the coefficient, standard error, test statistic, and p-value for the
-	# explanatory term of interest. In the Y-as-outcome mode, this is F. In factors_as_Y
-	# mode this is Y. If the term expands to multiple coefficients, such as a
-	# multi-level factor, the coefficient columns are set to NA and the p-value is
-	# taken from the omnibus drop1() test for the term.
-	sm <- summary(model)
-	coef_tab <- sm$coefficients
-	coef_names <- rownames(coef_tab)
-	quoted_term <- quoteFormulaName(term)
-	
-	# Numeric terms usually appear as an exact coefficient row. Binary factors often
-	# appear as one row whose name begins with the term name plus the non-reference level.
-	exact_matches <- coef_names[coef_names %in% c(term, quoted_term)]
-	prefix_matches <- coef_names[startsWith(coef_names, term) | startsWith(coef_names, quoted_term)]
-	candidates <- unique(c(exact_matches, prefix_matches))
-	
-	if (length(candidates) == 1L) {
-		row_name <- candidates[1]
-		p_value <- extractTermPValue(model, term)
-		if (is.na(p_value)) {
-			p_value <- unname(coef_tab[row_name, 4])
-		}
-		
-		# For lm(), the statistic column is a t statistic; for glm(), it is a z statistic.
-		return(c(
-						estimate = unname(coef_tab[row_name, "Estimate"]),
-						se = unname(coef_tab[row_name, "Std. Error"]),
-						statistic = unname(coef_tab[row_name, 3]),
-						p_value = p_value
-				))
+	# Map the primary term to its design-matrix columns via the model matrix's
+	# assign attribute. 
+	model_terms <- stats::terms(model)
+	term_labels <- attr(model_terms, "term.labels")
+	term_index <- match(term, term_labels)
+	if (is.na(term_index)) term_index <- match(quoteFormulaName(term), term_labels)
+	term_p <- extractTermPValue(model, term)
+	missing_result <- c(estimate = NA_real_, se = NA_real_,
+			statistic = NA_real_, p_value = term_p)
+	if (is.na(term_index)) return(missing_result)
+
+	mm <- stats::model.matrix(model)
+	assignment <- attr(mm, "assign")
+	if (is.null(assignment)) return(missing_result)
+	term_columns <- colnames(mm)[assignment == term_index]
+
+	# Multiple columns indicate a multi-parameter term. Keep the omnibus p-value
+	# but do not report a single coefficient, even if a column was aliased.
+	if (length(term_columns) != 1L) return(missing_result)
+	coef_tab <- summary(model)$coefficients
+	row_name <- term_columns[1L]
+	# An aliased coefficient is omitted from summary(model)$coefficients.
+	if (is.null(rownames(coef_tab)) || !row_name %in% rownames(coef_tab)) {
+		return(missing_result)
 	}
-	
-	c(
-			estimate = NA_real_,
-			se = NA_real_,
-			statistic = NA_real_,
-			p_value = extractTermPValue(model, term)
-	)
+	if (is.na(term_p)) term_p <- unname(coef_tab[row_name, 4L])
+	c(estimate = unname(coef_tab[row_name, "Estimate"]),
+			se = unname(coef_tab[row_name, "Std. Error"]),
+			statistic = unname(coef_tab[row_name, 3L]),
+			p_value = term_p)
 }
 
 summarizeRegressionModels <- function(res) {
@@ -1575,7 +1565,16 @@ plotSummaryTablePage <- function(summary_d, model_type, association_label = "F",
 	sort_idx <- order(display_d[[p_col]], na.last = TRUE)
 	display_d <- display_d[sort_idx, , drop = FALSE]
 	
-	# Format numeric columns for readability after sorting.
+	# Keep very small p-values compact without changing the original numeric
+	# summary or its sorting. Use three significant digits, with scientific
+	# notation when needed;
+	# zero is displayed explicitly and missing/non-finite values remain missing.
+	p_values <- display_d[[p_col]]
+	display_d[[p_col]] <- ifelse(
+			is.na(p_values) | !is.finite(p_values), NA_character_,
+			ifelse(p_values == 0, "0", sprintf("%.3g", p_values))
+	)
+	# Format the remaining numeric columns for the PDF table only.
 	for (j in seq_along(display_d)) {
 		if (is.numeric(display_d[[j]])) {
 			display_d[[j]] <- fmt(display_d[[j]], digits = 3)
@@ -1608,10 +1607,22 @@ plotSummaryTablePage <- function(summary_d, model_type, association_label = "F",
 		)
 		
 		# Draw the table using monospaced text for reliable alignment in a base PDF.
-		table_lines <- capture.output(print(page_d, row.names = FALSE, right = FALSE))
+		# Prevent R from splitting a wide data frame into separate column blocks.
+		# Restore the caller's console width immediately after capturing the table.
+		table_lines <- local({
+			old_options <- options(width = 10000L)
+			on.exit(options(old_options))
+			capture.output(print(page_d, row.names = FALSE, right = FALSE))
+		})
+		# Scale the whole table uniformly when long labels would exceed the page.
+		line_width <- max(graphics::strwidth(table_lines, units = "user",
+					cex = 0.75, family = "mono"), na.rm = TRUE)
+		table_cex <- if (is.finite(line_width) && line_width > 0.96) {
+			0.75 * 0.96 / line_width
+		} else 0.75
 		y <- 0.86
 		for (line in table_lines) {
-			graphics::text(0.02, y, line, adj = c(0, 1), cex = 0.75, family = "mono")
+			graphics::text(0.02, y, line, adj = c(0, 1), cex = table_cex, family = "mono")
 			y <- y - 0.028
 		}
 	}
