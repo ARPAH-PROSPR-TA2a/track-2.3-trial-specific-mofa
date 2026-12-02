@@ -24,4 +24,4 @@ gzip_res_file <- NULL
 #   "plots/*.png"  excludes PNG files directly under plots (and may match
 #                  deeper paths because '*' also matches '/' in glob2rx)
 # Set character(0) to include everything.
-exclude_files <- c("*.hdf5", "sample_metadata*")
+exclude_files <- c("*.hdf5", "sample_metadata*", "factor_values*")
