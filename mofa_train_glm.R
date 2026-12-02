@@ -1238,6 +1238,59 @@ summarizeMofaFactorPredictor <- function(predictor) {
 # Execute the configured training workflow.
 # -----------------------------------------------------------------------------
 
+# Build a predictor containing only the fields needed for prediction and
+# aggregate training summaries. Use allowlists for the fitted glmnet objects so
+# that observation-level fields (e.g., fit.preval and foldid) and model calls
+# are not included, even if a future package version adds them.
+.predictor_for_sharing <- function(predictor) {
+  keep_fields <- function(x, fields) {
+    out <- x[intersect(fields, names(x))]
+    class(out) <- class(x)
+    out
+  }
+
+  for (view_name in names(predictor$results)) {
+    for (factor_name in names(predictor$results[[view_name]])) {
+      res <- predictor$results[[view_name]][[factor_name]]
+      fit <- res$final_model
+      if (!inherits(fit, "cv.glmnet") ||
+          !inherits(fit$glmnet.fit, c("elnet", "lognet"))) {
+        stop("Cannot prepare an unsupported glmnet model for sharing.", call. = FALSE)
+      }
+      glmnet_fit <- keep_fields(fit$glmnet.fit, c(
+        "a0", "beta", "df", "dim", "lambda", "dev.ratio", "nulldev",
+        "npasses", "jerr", "offset"
+      ))
+      fit <- keep_fields(fit, c(
+        "lambda", "cvm", "cvsd", "cvup", "cvlo", "nzero", "name",
+        "lambda.min", "lambda.1se", "index"
+      ))
+      fit$glmnet.fit <- glmnet_fit
+      predictor$results[[view_name]][[factor_name]] <- list(
+        view_name = res$view_name,
+        factor_name = res$factor_name,
+        outcome_type = res$outcome_type,
+        n_samples = res$n_samples,
+        n_features = res$n_features,
+        features = res$features,
+        internal_cv = list(
+          metrics_by_repeat = res$internal_cv$metrics_by_repeat,
+          metrics_summary = res$internal_cv$metrics_summary
+        ),
+        final_model = fit,
+        lambda_choice = res$lambda_choice,
+        nonzero_coefficients = res$nonzero_coefficients
+      )
+    }
+  }
+  predictor
+}
+
+if (!is.logical(include_sample_ids) || length(include_sample_ids) != 1L ||
+    is.na(include_sample_ids)) {
+  stop("'include_sample_ids' must be TRUE or FALSE.", call. = FALSE)
+}
+
 # Validate the configured fitted-MOFA file before attempting to load it.
 if (!is.character(mofa_res_fname) || length(mofa_res_fname) != 1L ||
     is.na(mofa_res_fname) || !nzchar(mofa_res_fname)) {
@@ -1279,7 +1332,8 @@ predictor <- trainMofaFactorPredictor(
 )
 
 predictor_file <- file.path(glm_model_dir, "mofa_glm_predictor.rds")
-saveRDS(predictor, predictor_file)
+predictor_to_save <- if (include_sample_ids) predictor else .predictor_for_sharing(predictor)
+saveRDS(predictor_to_save, predictor_file)
 message("Saved GLM predictor object to: ", predictor_file)
 
 # Generate the PDF report and its supporting CSV tables in the same folder.

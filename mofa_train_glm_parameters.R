@@ -32,6 +32,11 @@ factors <- "all"
 # provide a character vector of view names.
 views <- "all"
 
+# Include training sample IDs and per-sample validation results in the saved
+# predictor. Set to FALSE when these subject-level data must not be shared.
+include_sample_ids <- FALSE
+
+
 # MOFA factor values are continuous outcomes. "binary" is accepted by the
 # training function for completeness but is not the normal MOFA use case.
 outcome_type <- "continuous"
