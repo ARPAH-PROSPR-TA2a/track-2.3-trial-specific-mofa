@@ -154,8 +154,10 @@ is enabled, `future` and `future.apply`. Its training report uses `ggplot2`.
 for Excel input/output. It also writes an RDS copy of the consolidated
 regression-summary tables using base R.
 
-The plotting report uses `ggplot2`, `corrplot`, `rmarkdown`, and MOFA2 plotting
-functions. 
+The plotting report uses `ggplot2`, `corrplot`, `rmarkdown`, and MOFA2 
+plotting functions. Some MOFA2 functions also require the `psych` package, 
+which must be installed separately if it is not already available in the 
+local R environment.
 
 The factor-interpretation workflow additionally uses packages for annotation,
 enrichment analysis, Excel output, and report generation, including `fgsea`,

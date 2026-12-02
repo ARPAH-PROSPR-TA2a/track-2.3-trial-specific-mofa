@@ -9,12 +9,18 @@
 # loadNamespace(), ::, or ::: calls. Computed names cannot be determined
 # reliably without executing the code and are reported for manual review.
 # Conditional calls are included even if their condition would be false.
+# Packages listed in mandatory_pacs are also checked, including dependencies
+# used inside packages that cannot be discovered by inspecting these files.
 
 local({
+  # Packages that must be checked even if no direct reference is found.
+  # psych is used by MOFA2::correlate_factors_with_covariates().
+  # Add further package names here as needed, for example: c("psych", "pkg2").
+  mandatory_pacs <- c("psych")
+
   r_files <- list.files(".", pattern = "\\.(r|rmd)$", full.names = TRUE, ignore.case = TRUE)
   if (length(r_files) == 0L) {
     cat("No R or R Markdown files found in:", normalizePath("."), "\n")
-    return(invisible(NULL))
   }
 
   packages <- character()
@@ -140,7 +146,8 @@ local({
     })
   }
 
-  packages <- sort(unique(packages))
+  # Include mandatory packages and remove duplicate names.
+  packages <- sort(unique(c(packages, mandatory_pacs)))
   # installed.packages() searches the library paths available to this R
   # session, including the user's library, rather than a different R install.
   installed <- rownames(utils::installed.packages(lib.loc = .libPaths()))
