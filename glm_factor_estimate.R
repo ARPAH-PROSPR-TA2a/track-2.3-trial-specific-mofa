@@ -37,9 +37,9 @@ source("methods.R", local = TRUE)
 #' @param factors Character vector of factors to predict, or "all" to use all
 #'   trained factors available for the selected views. Default is "all".
 #' @param combine_views How to combine multiple view-specific predictions for the
-#'   same factor. One of "mean", "median", "best_cv", or "none". If "none",
+#'   same factor. One of "mean", "median", "best_cv", "weighted_cv", or "none". If "none",
 #'   view-specific predictions are returned without combining. Default is "mean".
-#' @param metric_for_best_cv Metric used when combine_views = "best_cv". Higher
+#' @param metric_for_best_cv Metric used by "best_cv" and "weighted_cv". Higher
 #'   values are treated as better for Pearson, Spearman, and R-squared; lower
 #'   values are treated as better for RMSE and MAE. Default is "pearson".
 #' @param lambda_choice Optional lambda choice for prediction. If NULL, the
@@ -75,7 +75,7 @@ predictMofaFactorScores <- function(
   new_data_views,
   views = "all",
   factors = "all",
-  combine_views = c("mean", "median", "best_cv", "none"),
+  combine_views = c("mean", "median", "best_cv", "weighted_cv", "none"),
   metric_for_best_cv = "pearson",
   lambda_choice = NULL,
   verbose = TRUE
@@ -377,6 +377,52 @@ predictMofaFactorScores <- function(
     return(combined)
   }
 
+  if (method == "weighted_cv") {
+    if (!metric %in% c("pearson", "spearman", "r_squared", "rmse", "mae")) {
+      stop("Unsupported CV metric for weighted_cv: ", metric, call. = FALSE)
+    }
+    combined <- matrix(NA_real_, nrow = length(common_factors),
+                       ncol = length(common_samples),
+                       dimnames = list(common_factors, common_samples))
+    weights_by_factor <- scores_by_factor <- list()
+    for (factor_name in common_factors) {
+      scores <- setNames(rep(NA_real_, length(view_matrices)), names(view_matrices))
+      for (view_name in names(view_matrices)) {
+        res <- predictor$results[[view_name]][[factor_name]]
+        ms <- res$internal_cv$metrics_summary
+        if (is.null(ms) || nrow(ms) == 0L) next
+        row <- ms[!is.na(ms$metric) & ms$metric == metric, , drop = FALSE]
+        if (nrow(row)) scores[[view_name]] <- row$mean[[1L]]
+      }
+      valid <- is.finite(scores)
+      raw <- setNames(rep(0, length(scores)), names(scores))
+      if (!any(valid)) {
+        warning("No usable CV-derived weights for factor '", factor_name,
+                "'. Falling back to equal weights for this factor.", call. = FALSE)
+        raw[] <- 1
+      } else if (metric %in% c("rmse", "mae")) {
+        raw[valid] <- 1 / pmax(scores[valid], 1e-8)
+      } else {
+        raw[valid] <- pmax(scores[valid], 0)
+        if (sum(raw) == 0) raw[valid] <- 1
+      }
+      weights <- raw / sum(raw)
+      # Include only positive-weight views so a zero-weight missing prediction
+      # cannot turn an otherwise valid weighted estimate into NA.
+      active <- names(weights)[weights > 0]
+      pred_matrix <- do.call(cbind, lapply(active, function(view_name) {
+        view_matrices[[view_name]][factor_name, common_samples]
+      }))
+      combined[factor_name, ] <- as.numeric(pred_matrix %*% weights[active])
+      scores_by_factor[[factor_name]] <- scores
+      weights_by_factor[[factor_name]] <- weights
+    }
+    attr(combined, "metric") <- metric
+    attr(combined, "cv_scores") <- scores_by_factor
+    attr(combined, "view_weights") <- weights_by_factor
+    return(combined)
+  }
+
   stop("Unknown combine method: ", method, call. = FALSE)
 }
 
@@ -474,7 +520,7 @@ views_tag <- paste(vapply(actual_views, function(vn) {
 }, character(1)), collapse = "+")
 
 lambda_tag <- if (is.null(lambda_choice)) "trained" else gsub("\\.", "", lambda_choice)
-metric_tag <- if (combine_views == "best_cv") paste0("_metric=", metric_for_best_cv) else ""
+metric_tag <- if (combine_views %in% c("best_cv", "weighted_cv")) paste0("_metric=", metric_for_best_cv) else ""
 res_folder <- file.path(
   output_root,
   paste0(
@@ -599,6 +645,9 @@ combine_desc <- if (combine_views == "none") {
     "For each factor, predictions from the view with the best mean internal-CV ",
     metric_for_best_cv, " metric were used."
   )
+} else if (combine_views == "weighted_cv") {
+  paste0("For each factor, view-specific predictions were combined using weights derived from the mean internal-CV ",
+         metric_for_best_cv, " metric.")
 } else {
   paste0("View-specific factor estimates were combined using the ", combine_views, ".")
 }

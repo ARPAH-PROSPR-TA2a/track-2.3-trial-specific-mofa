@@ -119,10 +119,6 @@ use_change_scores <- TRUE
 # to construct the training predictor.
 scale_views <- TRUE
 
-# -----------------------------------------------------------------------------
-# predictMofaFactorScores() settings.
-# -----------------------------------------------------------------------------
-
 # Views to use from the predictor and the loaded external data. Use "all" or a
 # character vector of trained view names.
 views <- "all"
@@ -131,8 +127,9 @@ views <- "all"
 # Choices: "mean", "median", "best_cv", "none".
 combine_views <- "best_cv"
 
-# Internal-CV metric used to select a view when combine_views == "best_cv".
-# Supported metrics include "pearson", "spearman", "r_squared", "rmse", "mae".
+# Internal-CV metric used by "best_cv" to select a view and by "weighted_cv"
+# to weight the view-specific predictions. Supported metrics include 
+# "pearson", "spearman", "r_squared", "rmse", "mae".
 metric_for_best_cv <- "pearson"
 
 # Optional override for the lambda used at prediction time. NULL uses the lambda
