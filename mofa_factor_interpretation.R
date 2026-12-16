@@ -1,7 +1,8 @@
 # MOFA integrative factor interpretation pipeline
 #
 # Purpose:
-#   Given a MOFA/MOFA2 results object, extract per-factor feature loadings from
+#   Given a MOFA/MOFA2 results object or an exported feature-weights file,
+#   extract per-factor feature loadings from
 #   each available omics view, run view-specific enrichment analyses, and render
 #   a factor-by-factor PDF report with top features, enriched terms, and a
 #   cautious biological interpretation.
@@ -248,17 +249,109 @@ validate_go_ontologies <- function(go_ontology) {
 
 #' Extract feature loadings from a fitted MOFA object.
 #'
-#' Uses `MOFA2::get_weights()` to retrieve factor loadings, normalizes column
-#' names across possible MOFA2 output variants, and retains only supported omics views.
+# Read an exported weights file into a named list of feature-by-factor matrices.
+# The Excel export has one worksheet per view and feature IDs in the first column.
+read_feature_weights <- function(path) {
+	ext <- tolower(tools::file_ext(path))
+	if (ext == "rds") {
+		weights <- readRDS(path)
+	} else if (ext == "xlsx") {
+		require_namespace("xlsx", "reading feature weights")
+		wb <- xlsx::loadWorkbook(path)
+		sheets <- names(xlsx::getSheets(wb))
+		if (length(sheets) == 0L) stop("The weights workbook contains no worksheets.", call. = FALSE)
+		weights <- setNames(lapply(sheets, function(view) {
+			d <- xlsx::read.xlsx(path, sheetName = view, header = TRUE,
+					check.names = FALSE, stringsAsFactors = FALSE)
+			if (ncol(d) < 2L || nrow(d) == 0L) {
+				stop("Worksheet '", view, "' must contain feature IDs and factor weights.", call. = FALSE)
+			}
+			ids <- as.character(d[[1L]])
+			d <- d[-1L]
+			# A matrix preserves names even when there is a single factor.
+			m <- as.matrix(d)
+			rownames(m) <- ids
+			m
+		}), sheets)
+	} else {
+		stop("Feature weights must be an .rds or .xlsx file.", call. = FALSE)
+	}
+	if (!is.list(weights) || is.data.frame(weights) || length(weights) == 0L ||
+			is.null(names(weights)) || anyNA(names(weights)) ||
+			any(!nzchar(names(weights))) || anyDuplicated(names(weights))) {
+		stop("Feature weights must be a non-empty list with unique, non-empty view names.", call. = FALSE)
+	}
+	for (view in names(weights)) {
+		m <- weights[[view]]
+		if (!(is.matrix(m) || is.data.frame(m)) || nrow(m) == 0L || ncol(m) == 0L) {
+			stop("View '", view, "' must contain a non-empty feature-by-factor matrix.", call. = FALSE)
+		}
+		ids <- rownames(m)
+		factor_names <- colnames(m)
+		if (is.null(ids) || anyNA(ids) || any(!nzchar(trimws(ids))) || anyDuplicated(ids)) {
+			stop("View '", view, "' has missing or duplicate feature IDs.", call. = FALSE)
+		}
+		if (is.null(factor_names) || anyNA(factor_names) ||
+				any(!nzchar(trimws(factor_names))) || anyDuplicated(factor_names)) {
+			stop("View '", view, "' has missing or duplicate factor names.", call. = FALSE)
+		}
+		m <- as.matrix(m)
+		if (!(is.numeric(m) || is.character(m))) {
+			stop("View '", view, "' contains unsupported weight values.", call. = FALSE)
+		}
+		values <- suppressWarnings(as.numeric(m))
+		if (any(is.na(values) & !is.na(m) & nzchar(trimws(as.character(m)))) ||
+				any(is.infinite(values))) {
+			stop("View '", view, "' contains non-numeric or infinite weights.", call. = FALSE)
+		}
+		weights[[view]] <- matrix(values, nrow = nrow(m), ncol = ncol(m),
+				dimnames = dimnames(m))
+	}
+	structure(weights, class = c("MofaFeatureWeights", "list"))
+}
+
+#' Extract feature loadings from a MOFA object or exported weights.
 #'
-#' @param mofa_obj A fitted MOFA/MOFA2 object.
+#' @param mofa_obj A fitted MOFA object or weights from `read_feature_weights()`.
 #' @param views Character vector of view names to extract.
-#' @param factors Factor selection passed to `MOFA2::get_weights()`; use `"all"` for all factors.
-#'
+#' @param factors Factor names or indices; use `"all"` for all factors.
 #' @return Tibble with columns `view`, `factor`, `feature`, and `value`.
 extract_mofa_loadings <- function(mofa_obj,
 		views = c("proteomics", "methylation", "metabolomics", "expression"),
 		factors = "all") {
+	if (inherits(mofa_obj, "MofaFeatureWeights")) {
+		missing_views <- setdiff(views, names(mofa_obj))
+		if (length(missing_views)) stop("Requested view(s) not found: ",
+				paste(missing_views, collapse = ", "), call. = FALSE)
+		views <- validate_views(views)
+		if (!length(views)) stop("No supported views were selected.", call. = FALSE)
+		available_factors <- unique(unlist(lapply(mofa_obj[views], colnames), use.names = FALSE))
+		if (length(factors) == 1L && identical(factors, "all")) {
+			selected_factors <- available_factors
+		} else if (is.numeric(factors)) {
+			if (anyNA(factors) || any(!is.finite(factors)) ||
+					any(factors != floor(factors)) || any(factors < 1L | factors > length(available_factors))) {
+				stop("Factor indices must identify available factors.", call. = FALSE)
+			}
+			selected_factors <- available_factors[factors]
+		} else {
+			selected_factors <- as.character(factors)
+			missing_factors <- setdiff(selected_factors, available_factors)
+			if (length(missing_factors)) stop("Requested factor(s) not found: ",
+					paste(missing_factors, collapse = ", "), call. = FALSE)
+		}
+		if (!length(selected_factors)) stop("No factors were selected.", call. = FALSE)
+		return(purrr::map_dfr(views, function(view) {
+			m <- mofa_obj[[view]]
+			present <- intersect(selected_factors, colnames(m))
+			purrr::map_dfr(present, function(factor_name) {
+				# Extract before constructing the tibble: its factor column is
+				# recycled to one value per feature during tibble evaluation.
+				weights <- as.numeric(m[, factor_name, drop = TRUE])
+				tibble(view = view, factor = factor_name, feature = rownames(m), value = weights)
+			})
+		}) %>% filter(!is.na(value)))
+	}
 	# Loadings are the core inputs used by all downstream feature selection steps.
 	require_namespace("MOFA2", "extracting MOFA feature loadings")
 	
@@ -302,49 +395,6 @@ extract_mofa_loadings <- function(mofa_obj,
 					value = as.numeric(value)
 			) %>%
 			filter(!is.na(value))
-}
-
-# -----------------------------------------------------------------------------
-# Optional MOFA variance explained extraction
-# -----------------------------------------------------------------------------
-
-#' Extract variance explained from a fitted MOFA object when available.
-#'
-#' Attempts to retrieve the per-factor, per-view variance explained using
-#' `MOFA2::get_variance_explained()`. If extraction fails or the result format
-#' is not recognized, an empty tibble is returned.
-#'
-#' @param mofa_obj A fitted MOFA/MOFA2 object.
-#'
-#' @return Tibble with `factor`, `view`, and `variance_explained`, or an empty tibble.
-extract_variance_explained <- function(mofa_obj) {
-	# Variance-explained extraction is optional because MOFA object formats can vary.
-	if (!is_pkg_available("MOFA2")) return(tibble())
-	
-	out <- tryCatch({
-				ve <- MOFA2::get_variance_explained(mofa_obj)
-				
-				if (is.list(ve) && "r2_per_factor" %in% names(ve)) {
-					x <- ve$r2_per_factor
-				} else {
-					x <- ve
-				}
-				
-				if (is.matrix(x) || is.data.frame(x)) {
-					as.data.frame(x) %>%
-							rownames_to_column("factor") %>%
-							pivot_longer(-factor, names_to = "view", values_to = "variance_explained") %>%
-							mutate(
-									factor = as.character(factor),
-									view = as.character(view),
-									variance_explained = as.numeric(variance_explained)
-							)
-				} else {
-					tibble()
-				}
-			}, error = function(e) tibble())
-	
-	out
 }
 
 # -----------------------------------------------------------------------------
@@ -1679,7 +1729,7 @@ summarise_factor_interpretation <- function(enrichment_results,
 			ungroup()
 	
 	if (nrow(er) == 0) {
-		return("No enrichment terms passed the selected FDR threshold. Interpret this factor primarily from its top features and variance-explained profile.")
+		return("No enrichment terms passed the selected FDR threshold. Interpret this factor primarily from its top features.")
 	}
 	
 	pieces <- er %>%
@@ -1994,7 +2044,6 @@ render_mofa_pdf_report_base <- function(results,
 	selected_features <- results$selected_features
 	enrichment_results <- results$enrichment_results
 	top_features <- results$top_features
-	variance_explained <- results$variance_explained
 	interpretations <- results$interpretations
 	factor_ids <- sort(unique(loadings$factor))
 	
@@ -2028,15 +2077,6 @@ render_mofa_pdf_report_base <- function(results,
 	# Omit the selected-feature overview table from the PDF report.
 	# The selected features are still written to selected_factor_features.xlsx.
 	
-	# Overview: variance explained, if MOFA2 provided it successfully.
-	if (!is.null(variance_explained) && nrow(variance_explained) > 0) {
-		draw_table_pages(
-				variance_explained %>% arrange(factor, view),
-				title = "Overview: variance explained",
-				max_rows_per_page = 35
-		)
-	}
-	
 	# Factor-specific sections.
 	for (fac in factor_ids) {
 		# Interpretation page.
@@ -2046,14 +2086,6 @@ render_mofa_pdf_report_base <- function(results,
 			interp <- "No interpretation text was generated for this factor."
 		}
 		draw_wrapped_text(interp, y = 0.88, cex = 0.72)
-		
-		# Factor-specific variance explained.
-		if (!is.null(variance_explained) && nrow(variance_explained) > 0) {
-			ve <- variance_explained %>%
-					filter(factor == fac) %>%
-					arrange(desc(variance_explained))
-			draw_table_pages(ve, title = paste("Factor", fac, "variance explained"), max_rows_per_page = 30)
-		}
 		
 		# Factor-specific top features are optional because they can make the PDF long.
 		if (isTRUE(include_top_features)) {
@@ -2148,7 +2180,6 @@ write_report_rmd <- function(report_rmd_path) {
 			"selected_features <- res$selected_features",
 			"enrichment_results <- res$enrichment_results",
 			"top_features <- res$top_features",
-			"variance_explained <- res$variance_explained",
 			"interpretations <- res$interpretations",
 			"factors <- sort(unique(loadings$factor))",
 			"```",
@@ -2161,13 +2192,6 @@ write_report_rmd <- function(report_rmd_path) {
 			"loadings %>% count(view, name = 'n_features') %>% kable()",
 			"```",
 			"",
-			"```{r variance-explained}",
-			"if (nrow(variance_explained) > 0) {",
-			"  cat('## Variance explained by factor and view\n\n')",
-			"  variance_explained %>% arrange(factor, view) %>% kable(digits = 3)",
-			"}",
-			"```",
-			"",
 			"# Factor-level results",
 			"",
 			"```{r factor-sections, results='asis'}",
@@ -2176,14 +2200,6 @@ write_report_rmd <- function(report_rmd_path) {
 			"  if (fac %in% names(interpretations)) {",
 			"    cat('### Summary interpretation\n\n')",
 			"    cat(gsub('\n', '\n\n', interpretations[[fac]]), '\n\n')",
-			"  }",
-			"  if (nrow(variance_explained) > 0) {",
-			"    ve <- variance_explained %>% filter(factor == fac) %>% arrange(desc(variance_explained))",
-			"    if (nrow(ve) > 0) {",
-			"      cat('### Variance explained\n\n')",
-			"      print(kable(ve, digits = 3))",
-			"      cat('\n\n')",
-			"    }",
 			"  }",
 			"  if (isTRUE(params$include_top_features)) {",
 			"    tf <- top_features %>% filter(factor == fac) %>% arrange(view, direction, desc(abs(value)))",
@@ -2290,7 +2306,7 @@ render_mofa_report_rmarkdown_pdf <- function(results,
 #' be Illumina CpG IDs that can be mapped to Entrez IDs by missMethyl, and
 #' metabolomics features are matched to a Metabolon annotation table.
 #'
-#' @param mofa_obj A fitted MOFA/MOFA2 object.
+#' @param mofa_obj A fitted MOFA/MOFA2 object or weights from `read_feature_weights()`.
 #' @param metabolon_annotation Optional data frame containing Metabolon
 #'   annotations. Required for metabolomics enrichment. The table should include
 #'   the metabolite feature column specified by `metabolomics_feature_col` and
@@ -2301,8 +2317,7 @@ render_mofa_report_rmarkdown_pdf <- function(results,
 #'   names are ignored with a warning. The execution block also accepts the
 #'   convenience value `"all"`, which is expanded to all views in the loaded
 #'   MOFA object before this function is called.
-#' @param factors Factors to extract from the MOFA object. Passed to
-#'   `MOFA2::get_weights()`; use `"all"` to analyze all factors.
+#' @param factors Factor names or indices; use `"all"` to analyze all factors.
 #' @param selection_mode Character string specifying how high-loading features
 #'   are selected. Options are `"top_n"`, `"zscore"`, and `"quantile"`.
 #' @param top_n Integer. Number of positive and negative features selected per
@@ -2390,7 +2405,7 @@ render_mofa_report_rmarkdown_pdf <- function(results,
 run_mofa_integrative_interpretation <- function(mofa_obj,
 		metabolon_annotation = NULL,
 		output_dir = "mofa_integrative_report",
-		views = views_names(mofa_obj),
+		views = if (inherits(mofa_obj, "MofaFeatureWeights")) names(mofa_obj) else views_names(mofa_obj),
 		factors = "all",
 		selection_mode = c("top_n", "zscore", "quantile"),
 		top_n = 100,
@@ -2438,9 +2453,6 @@ run_mofa_integrative_interpretation <- function(mofa_obj,
 			views = views,
 			factors = factors
 	)
-	
-	message("Extracting variance explained, if available...")
-	variance_explained <- extract_variance_explained(mofa_obj)
 	
 	message("Selecting high-loading features...")
 	selected_features <- select_factor_features(
@@ -2536,7 +2548,6 @@ run_mofa_integrative_interpretation <- function(mofa_obj,
 	
 	results <- list(
 			loadings = loadings,
-			variance_explained = variance_explained,
 			selected_features = selected_features,
 			top_features = top_features,
 			enrichment_results = enrichment_results,
@@ -2781,8 +2792,16 @@ if (!file.exists(mofa_res_fname)) {
 	stop("MOFA results file does not exist: ", mofa_res_fname, call. = FALSE)
 }
 
-mofa_obj <- MOFA2::load_model(mofa_res_fname)
-available_views <- views_names(mofa_obj)
+input_ext <- tolower(tools::file_ext(mofa_res_fname))
+if (input_ext == "hdf5") {
+	mofa_obj <- MOFA2::load_model(mofa_res_fname)
+	available_views <- views_names(mofa_obj)
+} else if (input_ext %in% c("rds", "xlsx")) {
+	mofa_obj <- read_feature_weights(mofa_res_fname)
+	available_views <- names(mofa_obj)
+} else {
+	stop("mofa_res_fname must be a MOFA .hdf5 model or a feature-weights .rds or .xlsx file.", call. = FALSE)
+}
 
 # The parameter-file convenience value views = "all" means every view present
 # in the loaded MOFA object. Otherwise use the requested view vector unchanged.
