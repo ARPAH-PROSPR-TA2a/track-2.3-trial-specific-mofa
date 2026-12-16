@@ -94,7 +94,7 @@ provides a concise checklist for each study mode.
 | `regress_mofa_factors.R` | Runs regression between selected metadata variables and every available MOFA factor (in both directions, factor as the predictor and as the response variable) for multiple user-configured covariate sets, generates PDF reports, and writes consolidated Excel and RDS summaries of the fitted models and coefficients. |
 | `mofa_plots_report_parameters.R` | Configuration file for `mofa_plots_report.Rmd`. Identifies the fitted MOFA model and controls the metadata variables, factors, views, feature-weight plots, heatmaps, and dimensionality-reduction analyses included in the report. |
 | `mofa_plots_report.Rmd` | R Markdown report for visual inspection of a fitted MOFA model. User-configurable settings are read from `mofa_plots_report_parameters.R`. |
-| `mofa_factors_interpretation_parameters.R` | Configuration file for `mofa_factor_interpretation.R`. Identifies the fitted MOFA model and optional Metabolon annotation file and controls view/factor selection, feature-selection settings, GO ontologies, significance thresholds, report generation, and parallelization. |
+| `mofa_factors_interpretation_parameters.R` | Configuration file for `mofa_factor_interpretation.R`. Identifies the fitted MOFA model or exported feature weights and the optional Metabolon annotation file and controls view/factor selection, feature-selection settings, GO ontologies, significance thresholds, report generation, and parallelization. |
 | `mofa_factor_interpretation.R` | Biological interpretation workflow for fitted MOFA factors. Performs ranked GO enrichment for gene-oriented views, Metabolon over-representation analysis, and optional PDF reporting. |
 | `mofa_train_glm_parameters.R` | Configuration file for `mofa_train_glm.R`. Identifies the fitted MOFA model and controls factor/view selection, repeated validation, elastic-net settings, parallelization, and the training report. |
 | `mofa_train_glm.R` | Trains view-specific LASSO/elastic-net models that predict the learned MOFA factors from individual omics views. The resulting predictor object is used for later test-study factor estimation. |
@@ -463,7 +463,7 @@ The principal outputs are:
 
 | Output | Description |
 |---|---|
-| `model.hdf5` | Trained MOFA model. This is the primary input to `mofa_train_glm.R`, `regress_mofa_factors.R`, `mofa_plots_report.Rmd`, and `mofa_factor_interpretation.R`. |
+| `model.hdf5` | Trained MOFA model. This is the primary input to `mofa_train_glm.R`, `regress_mofa_factors.R`, and `mofa_plots_report.Rmd`, and can also be used by `mofa_factor_interpretation.R`. |
 | `logs/mofa_out.txt` | Log containing the training iteration output from `MOFA2::run_mofa()`. |
 | `factor_values.xlsx` | Samples x factors factor-value matrix. The worksheet is named using `study_name`. |
 | `factor_values.rds` | RDS version of the samples x factors factor-value matrix. |
@@ -743,7 +743,8 @@ After the model has been fitted and the relevant factors have been identified,
 `mofa_factor_interpretation.R` can be used to generate biological enrichment
 results and an optional factor-by-factor interpretation report.
 
-The script extracts feature loadings from the fitted MOFA model and performs
+The script reads feature loadings from the fitted MOFA model or from the
+exported `feature_weights.rds` or `feature_weights.xlsx` file and performs
 view-specific enrichment analyses. The current implementation includes:
 
 - signed ranked GO enrichment with `fgsea` for expression, proteomics, and
@@ -774,7 +775,7 @@ The main settings are:
 
 | Variable | Meaning |
 |---|---|
-| `mofa_res_fname` | Full path to the `model.hdf5` produced by `mofa_analysis.R`. |
+| `mofa_res_fname` | Full path to `model.hdf5`, `feature_weights.rds`, or `feature_weights.xlsx` produced by `mofa_analysis.R`. |
 | `metab_ann_fn` | Full path to the Metabolon annotation CSV file. This may be `NULL` when the MOFA model does not contain a `metabolomics` view. |
 | `go_ontology` | One or more GO namespaces to analyze with `fgsea`: `"BP"`, `"MF"`, and/or `"CC"`. Each ontology is analyzed separately and the results are combined. |
 | `qvalue_cutoff` | Maximum adjusted p-value retained in the enrichment results. The cutoff is applied uniformly to `fgsea` and metabolomics ORA results. |
@@ -831,12 +832,12 @@ The principal outputs in the `mofa_factor_interpretation` results folder are:
 
 | Output | Description |
 |---|---|
-| `mofa_integrative_factor_report_<ontologies>.pdf` | Optional landscape PDF report containing factor-level interpretation text, variance-explained information, and significant enrichment results. |
+| `mofa_integrative_factor_report_<ontologies>.pdf` | Optional landscape PDF report containing factor-level interpretation text and significant enrichment results. |
 | `enrichment_results_<ontologies>.xlsx` | Enrichment results across the selected factors and views. The workbook includes explanatory comments on recognized column headers. Results are reported using a consolidated schema shared by `fgsea` and metabolomics ORA. |
 | `mofa_integrative_results_<ontologies>.rds` | Condensed R results object containing only `enrichment_results`, `interpretations`, and `parameters`. |
 
-The full analysis result list, including loadings, selected features, top
-features, and variance explained, remains available in the in-memory object
+The full analysis result list, including loadings, selected features, and top
+features, remains available in the in-memory object
 `res` during an interactive run. 
 
 ## 5. `mofa_plots_report.Rmd`: Visualize the fitted MOFA model
@@ -973,8 +974,14 @@ The key settings are (most are analogous to the ones used in `mofa_parameters.R`
 | `treatment_labels` | Mapping between test-study clinical treatment codes and labels. |
 | `timepoint` | Test-study visit to estimate factor values for. |
 | `use_change_scores` | Whether test-study data should be converted to target-minus-baseline change scores before prediction. This must match the definition used in the training workflow. |
-| `combine_views` | How to combine view-specific predictions for the same factor: `"mean"`, `"median"`, `"best_cv"`, or `"none"`. Set this to `"best_cv"`. |
-| `metric_for_best_cv` | CV metric used when selecting the best view. Set this to `"pearson"`. |
+| `combine_views` | How to combine view-specific predictions for the same factor: `"mean"`, `"median"`, `"best_cv"`, `"weighted_cv"`, or `"none"`. Set this to `"best_cv"`. |
+| `metric_for_best_cv` | CV metric used to select the best view or weight predictions for `"weighted_cv"`. Set this to `"pearson"`. |
+
+With `"weighted_cv"`, weights are computed separately for each factor: positive
+correlation or R-squared scores are normalized, while RMSE and MAE use inverse
+error weights. Views without a finite score receive zero weight. If all finite
+goodness-of-fit scores are non-positive, those views receive equal weight; if no
+view has a finite score, all views receive equal weight with a warning.
 
 It is recommended that the values of the remaining parameters listed in 
 [`glm_factor_estimate_parameters.R`](glm_factor_estimate_parameters.R) be 
